@@ -5,8 +5,6 @@ import { z } from 'zod';
 import { constants } from 'node:fs';
 import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { openPinnedDirectory, pinnedChildPath } from './pinned-directory.js';
 import { createTool, textResult, errorResult } from './types.js';
 import { planSave, requireSaveSecretConfigured, saveError, SaveError } from '../onepassword-connect.js';
@@ -392,145 +390,6 @@ export const fillFormTool: Tool = createTool({
   },
 });
 
-/**
- * Treat extension warnings as failure signals, never as safe text to return to the caller.
- */
-function hasFieldWarning(result: unknown): boolean {
-  const warning = (result as { warning?: unknown } | undefined)?.warning;
-  return typeof warning === 'string' && warning.length > 0;
-}
-
-/**
- * Where `op` reads from, chosen with AGENT_BROWSER_OP_BACKEND:
- *   unset            the environment as it is (service account token, Connect, or the desktop app)
- *   connect          a 1Password Connect server (OP_CONNECT_HOST + OP_CONNECT_TOKEN); the service
- *                    account token is removed, so the read never spends its daily quota
- *   service-account  OP_SERVICE_ACCOUNT_TOKEN; OP_CONNECT_* are removed (op refuses both at once)
- * Any other value is an error: there is no silent fallback to the service account.
- */
-export function opEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const raw = env.AGENT_BROWSER_OP_BACKEND;
-  if (raw === undefined) return env;
-  const backend = raw.trim().toLowerCase();
-  const out: NodeJS.ProcessEnv = { ...env };
-  if (backend === 'connect') {
-    // A token pasted with its trailing newline breaks the Authorization header.
-    const host = (env.OP_CONNECT_HOST ?? '').trim();
-    const token = (env.OP_CONNECT_TOKEN ?? '').trim();
-    if (!host || !token) throw new Error('AGENT_BROWSER_OP_BACKEND=connect needs OP_CONNECT_HOST and OP_CONNECT_TOKEN');
-    out.OP_CONNECT_HOST = host;
-    out.OP_CONNECT_TOKEN = token;
-    delete out.OP_SERVICE_ACCOUNT_TOKEN;
-    return out;
-  }
-  if (backend === 'service-account') {
-    if (!env.OP_SERVICE_ACCOUNT_TOKEN?.trim()) {
-      throw new Error('AGENT_BROWSER_OP_BACKEND=service-account needs OP_SERVICE_ACCOUNT_TOKEN');
-    }
-    delete out.OP_CONNECT_HOST;
-    delete out.OP_CONNECT_TOKEN;
-    return out;
-  }
-  throw new Error(`AGENT_BROWSER_OP_BACKEND must be connect or service-account, not '${raw}'`);
-}
-
-/**
- * Read a secret from 1Password ON THE SERVER MACHINE. The reader is `op read <ref>`;
- * AGENT_BROWSER_OP_BIN points to another binary with the same contract (e.g. a wrapper that
- * unlocks through the desktop app, or one that picks the backend itself).
- */
-export async function readSecret(ref: string): Promise<string> {
-  if (ref.startsWith(OP_PERSONAL)) return readPersonalSecret(ref);
-  const bin = process.env.AGENT_BROWSER_OP_BIN || 'op';
-  const { stdout } = await promisify(execFile)(bin, ['read', ref], { timeout: 60000, env: opEnv() });
-  return stdout.replace(/\r?\n$/, '');
-}
-
-const OP_PERSONAL = 'op-personal://';
-
-/**
- * `op-personal://vault/item/field`: Dani's personal vaults through op-mcp-personal on his Mac (SC-1652).
- * Runs `AGENT_BROWSER_OPP_BIN [AGENT_BROWSER_OPP_ARGS…] resolve-for-fill op://vault/item/field`, without a
- * shell; the value comes back on stdout. In production the binary is `bridge/op-mcp-ssh` with
- * `--client agent-jake`: the Mac decides vaults, Telegram grant and log; this side only carries the value
- * to the field. The timeout covers a Touch ID prompt (op-mcp-personal gives up at 45 s). Unset bin: error,
- * never a fallback to `op`.
- */
-async function readPersonalSecret(ref: string): Promise<string> {
-  const bin = process.env.AGENT_BROWSER_OPP_BIN;
-  if (!bin) throw new Error('AGENT_BROWSER_OPP_BIN is not set');
-  const fixed = (process.env.AGENT_BROWSER_OPP_ARGS ?? '').split(' ').filter(Boolean);
-  const opRef = `op://${ref.slice(OP_PERSONAL.length)}`;
-  const { stdout } = await promisify(execFile)(bin, [...fixed, 'resolve-for-fill', opRef], { timeout: 60000 });
-  return stdout.replace(/\r?\n$/, '');
-}
-
-/**
- * Type a secret from 1Password into a field. The value never reaches the model: it is not in
- * the tool arguments or the result. A compatible extension must honor `secret` and redact
- * both request and response logs; older extensions are not safe for this operation.
- */
-const fillSecret = createTool({
-  name: 'browser_fill_secret',
-  description: 'Type a secret from 1Password (op://vault/item/field) into a field. The value is read on the server and omitted from this tool result. Requires a secret-aware extension that redacts request and response logs. Use it for passwords AND for 2FA/TOTP codes, never browser_type. TOTP: reference the OTP field of the item BY ITS FIELD ID with ?attribute=otp (op://vault/item/TOTP_xxxx?attribute=otp) and it types the current code; the field label changes with the app language. Without ?attribute=otp it would type the otpauth:// seed. Dani\'s personal vaults (llavero, Skirmshop, Private) use op-personal://vault/item/field: the first one of the day asks Dani on Telegram, so an error may mean the grant is pending.',
-  schema: z.object({
-    ref: z.string().optional().describe('Element reference from browser_state/snapshot'),
-    selector: z.string().optional().describe('CSS selector to find the element'),
-    secretRef: z.string()
-      .regex(/^op(?:-personal)?:\/\/[^/?#]+\/[^/?#]+\/(?:[^/?#]+\/)?[^/?#]+(?:\?[^#]+)?$/, 'secretRef must be a complete op://vault/item/field or op-personal://vault/item/field reference')
-      .regex(/^[^\x00-\x1f\x7f]+$/, 'secretRef must not contain control characters')
-      .refine(ref => ref.slice(ref.indexOf('://') + 3).split('?')[0].split('/').every(part => part.trim().length > 0), 'secretRef components must not be blank')
-      .describe('1Password secret reference, op://vault/item/field or op-personal://vault/item/field. TOTP code: op://vault/item/<OTP field id>?attribute=otp'),
-    clear: z.boolean().optional().default(true).describe('Clear existing text before typing'),
-  }).refine(
-    data => data.ref || data.selector,
-    { message: 'Either ref or selector must be provided' }
-  ),
-  async handle(context, params) {
-    let value: string;
-    try {
-      value = await (context.readSecret ?? readSecret)(params.secretRef);
-    } catch {
-      // A configurable reader may put secrets in stderr or its exception message.
-      return errorResult('Could not read the secret. Check the configured 1Password reader, credentials and AGENT_BROWSER_OP_BACKEND on the server.');
-    }
-    if (typeof value !== 'string' || !value) return errorResult('The configured reader returned an empty secret.');
-    let response: ExtensionResponse;
-    try {
-      response = await context.send('browser_type', {
-        ref: params.ref,
-        selector: params.selector,
-        text: value,
-        clear: params.clear,
-        secret: true,
-      });
-    } catch {
-      return errorResult('Could not deliver the secret to the browser. Check the connection and target field before retrying.');
-    }
-    if (response?.success !== true) {
-      return errorResult('Could not fill the target field. Check the field before retrying.');
-    }
-    if (hasFieldWarning(response.result) ||
-        (response.result as { typed?: unknown } | undefined)?.typed !== true ||
-        (response.result as { verified?: unknown } | undefined)?.verified !== true) {
-      // An error, not a success with a note: submitting a field without the secret (a 2FA code
-      // above all) burns an attempt.
-      return errorResult('Did not fill the target field as expected. Check the field before retrying or submitting.');
-    }
-    return textResult('Filled and verified the target field.');
-  },
-});
-
-export const fillSecretTool: Tool = {
-  schema: fillSecret.schema,
-  handle: async (context, params) => {
-    if (process.env.AGENT_BROWSER_FILL_SECRET_ENABLED !== 'true') {
-      return errorResult('Secret filling is disabled on this server.');
-    }
-    return fillSecret.handle(context, params);
-  },
-};
-
 /** What the extension may say about browser_read_secret: a closed set, with texts that carry no page content. */
 const SECRET_TEXT: Record<string, string> = {
   SECRET_NO_MATCH: 'No element matches the selector',
@@ -778,7 +637,6 @@ export const interactionTools: Tool[] = [
   uploadFileTool,
   dropTool,
   fillFormTool,
-  fillSecretTool,
   saveSecretTool,
   passkeyTool,
 ];

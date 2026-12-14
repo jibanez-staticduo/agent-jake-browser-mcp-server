@@ -12,13 +12,15 @@ import { connectionsTools } from './connections.js';
 import type { Tool } from '../types.js';
 import { isSaveSecretConfigured } from '../onepassword-connect.js';
 import { getPluginTools } from './plugins.js';
+import { createPrivateFillTools } from './private-fill.js';
+import type { SecretAliases } from '../secret-source.js';
 
 /**
  * Get all available tools. Plugins (another service behind this server) join the
  * same registry: they are advertised by `tools/list` and answered here, exactly
  * like the server-side browser tools. Nothing is advertised unless configured.
  */
-export function getAllTools(): Tool[] {
+export function getAllTools(aliases?: SecretAliases): Tool[] {
   return [
     ...navigationTools,
     ...stateTools,
@@ -29,9 +31,10 @@ export function getAllTools(): Tool[] {
     ...queryTools,
     ...connectionsTools,
     ...getPluginTools(),
+    ...(aliases ? createPrivateFillTools(aliases) : []),
   ].filter((tool) =>
     (tool.schema.name !== 'browser_save_secret' || isSaveSecretConfigured()) &&
-    (tool.schema.name !== 'browser_fill_secret' || process.env.AGENT_BROWSER_FILL_SECRET_ENABLED === 'true')
+    (tool.schema.name !== 'browser_run_code_unsafe' || !aliases?.size)
     && (tool.schema.name !== 'browser_get_cookies' || process.env.AGENT_BROWSER_GET_COOKIES_ENABLED === 'true')
   );
 }

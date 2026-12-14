@@ -37,6 +37,7 @@ interface TrackedTab {
   connectedAt: number;
   connectionEpoch: string | number;
   sessionClosed: boolean;
+  privateTarget: boolean;
 }
 
 interface ListedTab {
@@ -76,6 +77,7 @@ export interface TabReaper {
   tracked(): ReadonlyArray<Readonly<TrackedTab>>;
   ownerOf(connectionId: string, tabId: number): { sessionId: string; sessionClosed: boolean } | undefined;
   claim(connectionId: string, tabId: number, sessionId: string): boolean;
+  privateTargetOwnedBy(connectionId: string, tabId: number, sessionId: string): boolean;
 }
 
 const key = (connectionId: string, tabId: number) => `${connectionId}:${tabId}`;
@@ -146,7 +148,7 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
     }
   }
 
-  function adopt(sessionId: string, connectionId: string, tabId: number, url: string, windowId?: number) {
+  function adopt(sessionId: string, connectionId: string, tabId: number, url: string, windowId: number | undefined, privateTarget: boolean) {
     if (tabs.has(key(connectionId, tabId))) return;
     tabs.set(key(connectionId, tabId), {
       connectionId,
@@ -160,6 +162,7 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
       connectedAt: connectedAtOf(connectionId),
       connectionEpoch: epochOf(connectionId)!,
       sessionClosed: closedSessions.has(sessionId),
+      privateTarget,
     });
     logger.info(`[tab-reaper] tab ${tabId} on ${connectionId} belongs to session ${sessionId}`);
   }
@@ -180,14 +183,20 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
       const tab = (result.tab ?? {}) as { id?: number; url?: string; connected?: boolean; windowId?: number };
       const tabId = tab.id ?? (result.tabId as number | undefined);
       if (typeof tabId !== 'number') return;
-      adopt(sessionId, connectionId, tabId, tab.url || String(payload.url ?? ''), tab.windowId ?? (result.windowId as number | undefined));
+      adopt(sessionId, connectionId, tabId, tab.url || String(payload.url ?? ''), tab.windowId ?? (result.windowId as number | undefined), true);
       if (tab.connected !== false) currentTab.set(connectionId, tabId);
       if (keepOpenMinutes !== undefined) keep(connectionId, tabId, keepOpenMinutes);
       return;
     }
 
-    const opened = result.newTabOpened as { id?: number; url?: string; windowId?: number } | undefined;
-    if (typeof opened?.id === 'number') adopt(sessionId, connectionId, opened.id, opened.url ?? '', opened.windowId);
+    const opened = result.newTabOpened as { id?: number; url?: string; windowId?: number; openerTabId?: number; sourceFrameId?: number; privatePopupEligible?: boolean } | undefined;
+    if (typeof opened?.id === 'number') {
+      const ownedOpener = type === 'browser_click' && opened.privatePopupEligible === true &&
+        opened.sourceFrameId === 0 && typeof opened.openerTabId === 'number' &&
+        (payload.targetTabId === undefined || payload.targetTabId === opened.openerTabId) &&
+        privateTargetOwnedBy(connectionId, opened.openerTabId, sessionId);
+      adopt(sessionId, connectionId, opened.id, opened.url ?? '', opened.windowId, ownedOpener);
+    }
 
     if (type === 'browser_switch_tab' && typeof payload.tabId === 'number') {
       currentTab.set(connectionId, payload.tabId);
@@ -452,6 +461,12 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
     return { sessionId: tab.sessionId, sessionClosed: tab.sessionClosed };
   }
 
+  function privateTargetOwnedBy(connectionId: string, tabId: number, sessionId: string) {
+    const tab = tabs.get(key(connectionId, tabId));
+    return !!tab?.privateTarget && tab.connectionEpoch === epochOf(connectionId) &&
+      tab.sessionId === sessionId && !tab.sessionClosed;
+  }
+
   function claim(connectionId: string, tabId: number, sessionId: string): boolean {
     const tab = tabs.get(key(connectionId, tabId));
     if (!tab || closing.has(connectionId) || closedSessions.has(sessionId) || tab.connectionEpoch !== epochOf(connectionId)) return false;
@@ -470,6 +485,7 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
     sweep,
     tracked: () => [...tabs.values()],
     ownerOf,
+    privateTargetOwnedBy,
     claim,
   };
 }

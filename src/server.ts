@@ -9,6 +9,7 @@ import {
 import { createContext, type ContextManager } from './context.js';
 import { getAllTools } from './tools/index.js';
 import { logger } from './utils/logger.js';
+import { isPrivateTool, sessionRequired } from './tools/private-fill.js';
 import type { Tool, ToolResult } from './types.js';
 
 export interface ServerOptions {
@@ -61,6 +62,7 @@ export async function createServer(options: ServerOptions): Promise<MCPServer> {
   // Handle tools/call request
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: rawArgs } = request.params;
+    if (isPrivateTool(name)) return sessionRequired();
     const args = { ...(rawArgs ?? {}) } as Record<string, unknown>;
     // `connection` selects the browser and never reaches the extension.
     const connection =

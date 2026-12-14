@@ -18,7 +18,8 @@ Every tool declared by upstream is retained, including optional tools.
 | `browser_upload_file` | Retained | Upstream implementation; optional gates below |
 | `browser_drop` | Retained | Upstream implementation; optional gates below |
 | `browser_fill_form` | Retained | Upstream implementation; optional gates below |
-| `browser_fill_secret` | Retained | Upstream implementation; optional gates below |
+| `browser_fill_secret` | HTTP, provisioned aliases | Own tab or web popup with a paired extension. See [private credentials](../README.md#private-credentials-over-mcp). |
+| `browser_submit_secret` | HTTP, provisioned aliases | Explicit same-origin POST from the protected form. |
 | `browser_save_secret` | Retained | Upstream implementation; optional gates below |
 | `browser_passkey` | Retained | Upstream implementation; optional gates below |
 | `browser_navigate` | Retained | Upstream implementation; optional gates below |
@@ -67,7 +68,7 @@ Every tool declared by upstream is retained, including optional tools.
 | Session tabs/windows | Upstream windowPerSession, lazy background tab, explicit target, live claim validation retained; own closed-session guards and epoch invalidation added |
 | Cleanup | Upstream tab/window capabilities and echo checks retained; own participants, inflight activity, closing claims, retry and resweep guards; ownership and cleanup race tests |
 | New tab response | Current extension tab.id validated; malformed success never reported as success |
-| Fill secret | Default OFF, literal AGENT_BROWSER_FILL_SECRET_ENABLED=true gates catalog+handler; Connect/service-account reader can be injected; sanitized errors; typed=true and verified=true required; no length/reference result |
+| Fill secret | Default off. An operator alias file enables the HTTP tools, with paired-browser and session-owned-tab checks. The browser binds the write to the prepared document and field. Results report status only. |
 | Save secret | Upstream Connect-only write token/vault-ID allowlist, explicit overwrite, OTP validation, RE2JS extraction and sanitized result retained unchanged |
 | Passkeys | Upstream use/enroll and ceremony report validation retained unchanged; no real credentials enabled in verification |
 | Paseo plugins | Upstream external tools, no browser arguments, upstream timeouts/configuration retained unchanged |
