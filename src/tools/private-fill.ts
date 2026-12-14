@@ -6,6 +6,7 @@ import { createTool, errorResult, textResult } from './types.js';
 export const PRIVATE_FILL = 'browser_fill_secret';
 export const PRIVATE_SUBMIT = 'browser_submit_secret';
 export const isPrivateTool = (name: string) => name === PRIVATE_FILL || name === PRIVATE_SUBMIT;
+const preparationTicket = z.uuid();
 
 export function createPrivateFillTools(aliases: SecretAliases): Tool[] {
   if (!aliases.size) return [];
@@ -21,25 +22,26 @@ export function createPrivateFillTools(aliases: SecretAliases): Tool[] {
     async handle(context, { alias, ...target }) {
       if (!context.withPrivateTab) return sessionRequired();
       const entry = aliases.get(alias)!;
-      return context.withPrivateTab(entry.connectionId, async (send, sessionId) => {
+      return context.withPrivateTab(entry.connectionId, async (send, sessionId, assertPermitted, signal) => {
         const ready = await send('private_fill_prepare', {
           ...target, alias, origin: entry.origin,
           authorizedSelector: entry.selector, inputType: entry.inputType, sessionId,
         });
         if (ready.error?.code === 'UNKNOWN_TOOL') return errorResult('This browser extension does not support private credential filling.');
         const ticket = (ready.result as { ticket?: unknown } | undefined)?.ticket;
-        if (!ready.success || typeof ticket !== 'string' || !/^[\da-f-]{36}$/.test(ticket)) {
+        if (ready.success !== true || !preparationTicket.safeParse(ticket).success) {
           return errorResult('Private fill was refused. Check the authorized origin, field, and session tab.');
         }
+        assertPermitted();
 
         let value: string;
         try {
-          value = await resolveSecret(entry.source);
+          value = await resolveSecret(entry.source, process.env, signal);
         } catch {
           return errorResult('Could not read the configured credential source.');
         }
         const filled = await send('private_fill_write', { ticket, value, sessionId });
-        if (!filled.success || (filled.result as { filled?: unknown } | undefined)?.filled !== true) {
+        if (filled.success !== true || (filled.result as { filled?: unknown } | undefined)?.filled !== true) {
           return errorResult('Private fill could not be verified. The document may have changed.');
         }
         return textResult('Filled the authorized field. Use browser_submit_secret to submit explicitly.');
@@ -57,7 +59,7 @@ export function createPrivateFillTools(aliases: SecretAliases): Tool[] {
         const response = await send('private_fill_submit', {
           alias: params.alias, origin: entry.origin, authorizedSelector: entry.selector, sessionId,
         });
-        return response.success && (response.result as { submitted?: unknown } | undefined)?.submitted === true
+        return response.success === true && (response.result as { submitted?: unknown } | undefined)?.submitted === true
           ? textResult('Requested submission of the authorized form.')
           : errorResult('Private submission was refused. Use the same session tab and a same-origin POST form.');
       });

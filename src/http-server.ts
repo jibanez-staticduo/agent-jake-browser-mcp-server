@@ -131,6 +131,15 @@ function annotateToolSchema(tool) {
   }
   annotated.inputSchema.properties.connection ??= { ...CONNECTION_FIELD };
   if (acceptsExplicitTab(annotated.name)) annotated.inputSchema.properties.tabId ??= { ...TAB_FIELD };
+  if (isPrivateTool(annotated.name)) {
+    annotated.inputSchema.properties.connection = {
+      type: 'string', pattern: '\\S', description: 'The browser paired through LAN setup for this alias.',
+    };
+    annotated.inputSchema.properties.tabId = {
+      type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+      description: 'A tab opened by this session, or a supported popup it opened. Switching to an existing tab does not authorize private fills.',
+    };
+  }
   return annotated;
 }
 
@@ -149,7 +158,7 @@ function textContent(text, isError) {
  * Resolve the target browser, run the tool against that connection and keep
  * `connection` out of the arguments sent to the extension.
  */
-async function callTool(name, rawArgs, sessionId) {
+async function callTool(name, rawArgs, sessionId, signal) {
   const tool = toolMap.get(name);
   if (!tool) return textContent(`Unknown tool: ${name}`, true);
   tabReaper.touchSession(sessionId);
@@ -228,7 +237,9 @@ async function callTool(name, rawArgs, sessionId) {
   const keepOpenMinutes = typeof args.keepOpenMinutes === 'number' ? args.keepOpenMinutes : undefined;
   // The reaper sits under the router: it sees what is sent to the browser (never a refused command).
   const tracked = tabReaper.track(context.forConnection(target.connectionId), sessionId, target.connectionId, keepOpenMinutes);
-  return tool.handle(sessionTabs.route(tracked, sessionId, target.connectionId, { explicitTabId, paired: context.wsServer.isPairedConnection(target.connectionId) }), args);
+  return tool.handle(sessionTabs.route(tracked, sessionId, target.connectionId, {
+    explicitTabId, paired: context.wsServer.isPairedConnection(target.connectionId), signal,
+  }), args);
 }
 
 function createMcpServer() {
@@ -245,7 +256,7 @@ function createMcpServer() {
   // clients see a tool result instead of a JSON-RPC -32603 they cannot tell apart from a server bug.
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     try {
-      return await callTool(request.params.name, request.params.arguments, extra?.sessionId);
+      return await callTool(request.params.name, request.params.arguments, extra?.sessionId, extra?.signal);
     } catch (error) {
       const message = isPrivateTool(request.params.name) ? 'Private credential operation failed.' : error instanceof Error ? error.message : String(error);
       return textContent(message, true);

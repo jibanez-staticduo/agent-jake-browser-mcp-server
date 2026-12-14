@@ -155,7 +155,7 @@ export interface ToolSchema {
 export interface Context {
   withPrivateTab?(
     connectionId: string,
-    run: (send: Context['send'], sessionId: string) => Promise<ToolResult>,
+    run: (send: Context['send'], sessionId: string, assertPermitted: () => void, signal?: AbortSignal) => Promise<ToolResult>,
   ): Promise<ToolResult>;
   send(
     type: ToolName,

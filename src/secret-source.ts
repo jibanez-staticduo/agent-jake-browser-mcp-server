@@ -105,8 +105,10 @@ export function opEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 export async function resolveSecret(
   source: SecretEntry['source'],
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<string> {
   try {
+    signal?.throwIfAborted();
     const bytes = source.type === 'file'
       ? await readPrivateFile(source.path, MAX_SECRET_BYTES)
       : (await promisify(execFile)(env.AGENT_BROWSER_OP_BIN || 'op', ['read', source.reference, '--no-newline'], {
@@ -115,6 +117,7 @@ export async function resolveSecret(
         maxBuffer: MAX_SECRET_BYTES,
         timeout: 15_000,
         killSignal: 'SIGKILL',
+        signal,
         env: opEnv(env),
       })).stdout;
     const value = utf8.decode(bytes);

@@ -62,6 +62,7 @@ export interface RouteOptions {
   /** `tabId` the caller asked for on a command that does not have one of its own. */
   explicitTabId?: number;
   paired?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface SessionTabs {
@@ -233,21 +234,27 @@ export function createSessionTabs(ownership?: TabOwnership): SessionTabs {
     return {
       ...context,
       withPrivateTab: (authorizedConnection, run) => queued(connectionId, async () => {
+        options.signal?.throwIfAborted();
         const epoch = invalidate(context, connectionId);
         const tabId = options.explicitTabId ?? (sessionId ? tabs.get(key(sessionId, connectionId)) : undefined);
-        if (!sessionId || !options.paired || authorizedConnection !== connectionId || tabId === undefined) {
+        if (!sessionId || authorizedConnection !== connectionId || tabId === undefined) {
           return errorResult('Private credential tools require a paired browser and a tab owned by this session.');
         }
+        if (!options.paired) return errorResult('Private credential tools require a browser paired through LAN setup with a bound token.');
         const permitted = () => {
           return invalidate(context, connectionId) === epoch && !closedSessions.has(sessionId) &&
             ownership?.privateTargetOwnedBy?.(connectionId, tabId, sessionId) === true;
         };
         if (!permitted()) return errorResult('Private credential tools require a tab owned by this session.');
-        const send: Context['send'] = (type, payload) => {
+        const assertPermitted = () => {
+          options.signal?.throwIfAborted();
           if (!permitted()) throw new Error('The session no longer owns this tab.');
+        };
+        const send: Context['send'] = (type, payload) => {
+          assertPermitted();
           return context.send(type, { ...payload, targetTabId: tabId });
         };
-        return run(send, sessionId);
+        return run(send, sessionId, assertPermitted, options.signal);
       }),
       claimTab: (tabId) => queued(connectionId, async () => {
         invalidate(context, connectionId);

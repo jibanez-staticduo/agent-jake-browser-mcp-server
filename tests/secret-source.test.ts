@@ -48,6 +48,8 @@ if (process.env.FAIL) process.exitCode = 4;
     };
     const source = { type: '1password', reference } as const;
     expect(await resolveSecret(source, env)).toBe(' synthetic-op ');
+    const otp = 'op://Fixture/Example/otp-field-id?attribute=otp';
+    await expect(resolveSecret({ ...source, reference: otp }, { ...env, EXPECTED: otp })).resolves.toBe(' synthetic-op ');
     await expect(resolveSecret(source, { ...env, FAIL: '1' })).rejects.toThrow(
       /^The configured credential source did not return valid single-line UTF-8 text\.$/,
     );

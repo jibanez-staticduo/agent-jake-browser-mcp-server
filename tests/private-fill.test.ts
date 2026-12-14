@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,10 +48,12 @@ function harness() {
     claim: () => false,
     privateTargetOwnedBy: (_connection, _tab, session) => session === owner,
   });
-  const forSession = (id = owner, paired = true) => registry.route(browser, id, 'paired', { explicitTabId: 7, paired });
+  const forSession = (id = owner, paired = true, signal?: AbortSignal) =>
+    registry.route(browser, id, 'paired', { explicitTabId: 7, paired, signal });
   const fill = getAllTools(aliases).find(tool => tool.schema.name === 'browser_fill_secret')!;
+  const submit = getAllTools(aliases).find(tool => tool.schema.name === 'browser_submit_secret')!;
   return {
-    send, fill, forSession,
+    send, fill, submit, forSession, registry,
     disconnect: () => { epoch = 'replacement'; },
     transfer: () => { owner = 'session-2'; },
   };
@@ -105,6 +107,41 @@ describe('private fill routing and results', () => {
     expect((await fill.handle(forSession('session-1', false), { alias, selector })).isError).toBe(true);
     expect((await fill.handle(forSession('session-2'), { alias, selector })).isError).toBe(true);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not submit after cancellation while waiting for the browser queue', async () => {
+    const { registry, submit, send, forSession } = harness();
+    const gate = Promise.withResolvers<void>();
+    const first = registry.exclusive('paired', () => gate.promise);
+    const controller = new AbortController();
+    const result = submit.handle(forSession('session-1', true, controller.signal), { alias });
+    controller.abort();
+    gate.resolve();
+    await first;
+    expect((await result).isError).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['closed session', 'invalid ticket', 'nonboolean success'])('does not read the provider after %s', async mode => {
+    const bin = join(dir, 'op');
+    const marker = join(dir, 'provider-read');
+    await writeFile(bin, `#!${process.execPath}
+require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called');
+process.stdout.write('synthetic');
+`, { mode: 0o700 });
+    const entry = aliases.get(alias)!;
+    aliases = new Map([[alias, { ...entry, source: { type: '1password', reference: 'op://Fixture/Example/Password' } }]]);
+    vi.stubEnv('AGENT_BROWSER_OP_BIN', bin);
+    const { registry, fill, send, forSession } = harness();
+    send.mockImplementationOnce(async () => {
+      if (mode === 'closed session') registry.sessionClosed('session-1');
+      if (mode === 'invalid ticket') return answer({ ticket: '-'.repeat(36) });
+      if (mode === 'nonboolean success') return { ...answer({ ticket }), success: 1 as unknown as boolean };
+      return answer({ ticket });
+    });
+    expect((await fill.handle(forSession(), { alias, selector })).isError).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(stat(marker)).rejects.toHaveProperty('code', 'ENOENT');
   });
 
   it.each(['ready', 'changed connection', 'changed owner'])('withholds the value after %s refusal or change', async mode => {

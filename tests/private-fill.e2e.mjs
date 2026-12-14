@@ -22,9 +22,11 @@ const canaryFile = '  fixture-file-\u00e9-\u{1f512}  ';
 const canaryOp = '  fixture-popup-\u00f8  ';
 const opError = 'FIXTURE-RESOLVER-STDERR';
 const opReference = 'op://Fixture Vault/Example/Password';
-const id = randomUUID();
+let id;
+const legacyId = randomUUID();
 const otherId = randomUUID();
-const token = randomUUID();
+let token;
+const legacyToken = randomUUID();
 const otherToken = randomUUID();
 const backgroundLog = [];
 const outputs = [];
@@ -144,6 +146,54 @@ try {
   const httpUrl = 'http://127.0.0.1:' + httpPort;
   const wsUrl = 'ws://127.0.0.1:' + wsPort;
   const valuePath = await privateFile('value', canaryFile);
+  const setupOrigin = 'https://127.0.0.1:' + httpPort;
+  const setupPath = await privateFile('setup.json', JSON.stringify({
+    origin: setupOrigin, wsUrl: 'wss://setup.example.test/ws', lanCidrs: ['127.0.0.0/8'],
+    baseUrl: 'https://models.example.test/v1', apiKey: 'fixture-key',
+    mcpUrl: 'https://gateway.example.test/mcp', mcpToken: 'fixture-token',
+  }));
+  const aliasPath = join(dir, 'aliases.json');
+  const tokenPath = await privateFile('tokens.json', JSON.stringify({ tokens: [
+    { token: legacyToken, connectionId: legacyId, label: 'fixture-legacy' },
+    { token: otherToken, connectionId: otherId, label: 'fixture-reconnect', bound: true },
+  ] }));
+  function startCandidate(env) {
+    const child = spawn(process.execPath, ['dist/http-server.js'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: {
+        ...process.env, MCP_HTTP_PORT: String(httpPort), MCP_HTTP_HOST: '127.0.0.1',
+        BROWSER_WS_PORT: String(wsPort), BROWSER_WS_HOST: '127.0.0.1', BROWSER_TOKEN_STORE: tokenPath,
+        AGENT_BROWSER_SETUP_FILE: setupPath, BROWSER_WS_TOKEN: '', BROWSER_ALLOW_PAIRING: 'false',
+        AGENT_BROWSER_FILL_SECRET_ENABLED: 'true', AGENT_BROWSER_ALLOW_UNSAFE_CODE: '1',
+        ...env,
+      },
+    });
+    child.stdout.on('data', chunk => { serverLog += chunk; });
+    child.stderr.on('data', chunk => { serverLog += chunk; });
+    return child;
+  }
+  processHandle = startCandidate({ AGENT_BROWSER_SECRET_ALIASES_FILE: '' });
+  await until(async () => (await fetch(httpUrl + '/healthz')).ok, 'previous configuration without aliases');
+  const oldClient = await connect(httpUrl);
+  assert.ok(!(await oldClient.listTools()).tools.some(tool => tool.name === 'browser_fill_secret'));
+  await oldClient.close();
+  async function setup(action, body, requestOrigin, headers = {}) {
+    const response = await fetch(httpUrl + '/setup/' + action, {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: requestOrigin, ...headers },
+      body: JSON.stringify(body),
+    });
+    assert.ok(response.ok, 'Fixture LAN setup ' + action + ': HTTP ' + response.status);
+    return response.json();
+  }
+  const extensionOrigin = 'chrome-extension://' + 'a'.repeat(32);
+  const exchange = await setup('start', { host: 'Fixture', profile: 'Chromium' }, extensionOrigin);
+  await setup('approve', { code: exchange.approvalCode }, setupOrigin, { 'sec-fetch-site': 'same-origin' });
+  const { config } = await setup('status', { pollSecret: exchange.pollSecret }, extensionOrigin);
+  ({ connectionId: id, token } = config);
+  assert.notEqual(id, legacyId);
+  const shutdown = once(processHandle, 'exit');
+  processHandle.kill();
+  await shutdown;
+
   const statePath = join(dir, 'op-invocations');
   const releasePath = join(dir, 'release');
   const binary = await privateFile('op-fixture', `#!${process.execPath}
@@ -167,37 +217,33 @@ if (reference.endsWith('/Broken')) {
 `, 0o700);
   const entry = { connectionId: id, origin, selector: '#password' };
   const op = reference => ({ type: '1password', reference });
-  const aliasPath = await privateFile('aliases.json', JSON.stringify({
+  await privateFile('aliases.json', JSON.stringify({
     'fixture-web': { ...entry, source: { type: 'file', path: valuePath } },
     'fixture-popup': { ...entry, source: op(opReference) },
     'fixture-broken': { ...entry, source: op('op://Fixture/Item/Broken') },
     'fixture-delayed': { ...entry, source: op('op://Fixture/Item/Delayed') },
     'fixture-reconnect': { ...entry, connectionId: otherId, source: op('op://Fixture/Item/Delayed') },
+    'fixture-legacy': { ...entry, connectionId: legacyId, source: { type: 'file', path: valuePath } },
   }));
-  const tokenPath = await privateFile('tokens.json', JSON.stringify({ tokens: [
-    { token, connectionId: id, label: 'fixture-chromium', bound: true },
-    { token: otherToken, connectionId: otherId, label: 'fixture-reconnect', bound: true },
-  ] }));
   const invoked = async () => (await readFile(statePath, 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
   releaseDelayed = () => writeFile(releasePath, '');
-  processHandle = spawn(process.execPath, ['dist/http-server.js'], {
-    cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: {
-      ...process.env, MCP_HTTP_PORT: String(httpPort), MCP_HTTP_HOST: '127.0.0.1',
-      BROWSER_WS_PORT: String(wsPort), BROWSER_WS_HOST: '127.0.0.1', BROWSER_TOKEN_STORE: tokenPath,
-      AGENT_BROWSER_SETUP_FILE: '', BROWSER_WS_TOKEN: '', BROWSER_ALLOW_PAIRING: 'false',
-      AGENT_BROWSER_FILL_SECRET_ENABLED: 'true', AGENT_BROWSER_SECRET_ALIASES_FILE: aliasPath,
-      AGENT_BROWSER_OP_BIN: binary, AGENT_BROWSER_OP_BACKEND: 'service-account', OP_SERVICE_ACCOUNT_TOKEN: 'synthetic', AGENT_BROWSER_ALLOW_UNSAFE_CODE: '1',
-      TEST_INVOKES: statePath, TEST_RELEASE: releasePath,
-    },
+  processHandle = startCandidate({
+    AGENT_BROWSER_SECRET_ALIASES_FILE: aliasPath,
+    AGENT_BROWSER_OP_BIN: binary, AGENT_BROWSER_OP_BACKEND: 'service-account', OP_SERVICE_ACCOUNT_TOKEN: 'synthetic',
+    TEST_INVOKES: statePath, TEST_RELEASE: releasePath,
   });
-  processHandle.stdout.on('data', chunk => { serverLog += chunk; });
-  processHandle.stderr.on('data', chunk => { serverLog += chunk; });
   await until(async () => (await fetch(httpUrl + '/healthz')).ok, 'candidate HTTP server');
   const a = await connect(httpUrl);
   const b = await connect(httpUrl);
   const { tools } = await a.listTools();
   const fill = tools.find(tool => tool.name === 'browser_fill_secret');
   assert.ok(fill);
+  for (const name of ['browser_fill_secret', 'browser_submit_secret']) {
+    const properties = tools.find(tool => tool.name === name).inputSchema.properties;
+    assert.equal(properties.tabId.minimum, 1);
+    assert.equal(properties.tabId.maximum, Number.MAX_SAFE_INTEGER);
+    assert.equal(new RegExp(properties.connection.pattern).test('   '), false);
+  }
   assert.ok(tools.some(tool => tool.name === 'browser_submit_secret'));
   assert.ok(!tools.some(tool => tool.name === 'browser_run_code_unsafe' || tool.name.startsWith('private_fill_')));
   const advertised = JSON.stringify(fill);
@@ -243,6 +289,10 @@ if (reference.endsWith('/Broken')) {
   const foreignId = Number((await ok(a, 'browser_list_tabs', { connection: id })).match(/\[(\d+)\][^\n]*\n[^\n]*\/personal/)?.[1]);
   assert.ok(foreignId > 0);
   await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), selector: '#password', tabId: foreignId }, /owned/i);
+  for (const tabId of [0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), selector: '#password', tabId }, /invalid tabId/i);
+  }
+  await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), selector: '#password', connection: '   ', tabId: webId }, /invalid private credential connection/i);
   await refused(b, 'browser_fill_secret', { alias: alias('fixture-popup'), selector: '#password', connection: id, tabId: webId }, /owned/i);
   await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), selector: '#other', tabId: webId }, /refused/i);
   await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), ref: 'f1:s1e1', tabId: webId });
@@ -269,6 +319,24 @@ if (reference.endsWith('/Broken')) {
   ]);
   assert.equal(await valueMatches(racePage, ''), true);
   await rm(releasePath);
+
+  const cancelledId = await tab(a, origin + '/cancelled');
+  const cancelledPage = await until(() => browser.pages().find(page => pageUrl(page, '/cancelled')), 'cancellation fixture');
+  const controller = new AbortController();
+  const readsBeforeCancel = await invoked();
+  const cancelled = a.callTool({
+    name: 'browser_fill_secret',
+    arguments: { alias: alias('fixture-delayed'), selector: '#password', tabId: cancelledId },
+  }, undefined, { signal: controller.signal }).then(
+    () => { throw new Error('Expected the MCP call to be cancelled'); },
+    error => assert.equal(Boolean(error), true),
+  );
+  await until(async () => await invoked() > readsBeforeCancel, 'resolver started for cancelled fill');
+  controller.abort();
+  await cancelled;
+  await ok(a, 'browser_state', { tabId: cancelledId });
+  assert.equal(await valueMatches(cancelledPage, ''), true);
+  await ok(a, 'browser_close_tab', { tabId: cancelledId });
 
   await ok(a, 'browser_switch_tab', { tabId: foreignId });
   const unrelatedPromise = browser.waitForEvent('page');
@@ -318,8 +386,8 @@ if (reference.endsWith('/Broken')) {
   await refused(a, 'browser_state', { tabId: webId });
   await ok(a, 'browser_close_tab', { tabId: webId });
 
-  async function fakeBrowser(receivedTypes) {
-    const socket = new WebSocket(wsUrl + '/?connectionId=' + otherId + '&token=' + otherToken, {
+  async function fakeBrowser(receivedTypes, connectionId = otherId, connectionToken = otherToken) {
+    const socket = new WebSocket(wsUrl + '/?' + new URLSearchParams({ connectionId, token: connectionToken }), {
       origin: 'chrome-extension://' + 'b'.repeat(32),
     });
     socket.on('message', data => {
@@ -338,6 +406,17 @@ if (reference.endsWith('/Broken')) {
 
   const originalCalls = [];
   const replacementCalls = [];
+  const legacyCalls = [];
+  const legacy = await fakeBrowser(legacyCalls, legacyId, legacyToken);
+  try {
+    const legacyTab = await tab(b, origin + '/legacy', legacyId);
+    await refused(b, 'browser_fill_secret', {
+      alias: alias('fixture-legacy'), selector: '#password', tabId: legacyTab, connection: legacyId,
+    }, /LAN setup/);
+    assert.ok(!legacyCalls.includes('private_fill_prepare'));
+  } finally {
+    legacy.terminate();
+  }
   socket = await fakeBrowser(originalCalls);
   const selectedTab = await tab(a, origin + '/reconnect', otherId);
   const readsBeforeRestart = await invoked();

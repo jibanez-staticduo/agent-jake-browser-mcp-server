@@ -136,8 +136,7 @@ also works while nothing is connected.
 | `AGENT_BROWSER_CONNECTION_LABELS` | unset | JSON map of `connectionId` to a friendly name (e.g. `{"259bc…":"mac"}`), so an MCP session can pick a paired browser by `id` or `name` instead of the global most-recently-used. |
 | `AGENT_BROWSER_DEFAULT_CONNECTION` | unset (most recently used) | Connection `id` or `name` used when a session has not chosen one. |
 | `AGENT_BROWSER_SECRET_ALIASES_FILE` | unset | Absolute path to a private JSON file with operator-provisioned aliases and destinations. |
-| `AGENT_BROWSER_OP_BIN` | `op` | Trusted 1Password CLI binary, invoked without a shell as `op read <reference> --no-newline`. |
-| `AGENT_BROWSER_OPP_ARGS` | empty | Fixed leading arguments for `AGENT_BROWSER_OPP_BIN`, space-separated (`--client agent-jake`). |
+| `AGENT_BROWSER_OP_BIN` | `op` | Trusted 1Password CLI binary or compatible wrapper, invoked without a shell as `op read <reference> --no-newline` with a 15-second limit. |
 | `AGENT_BROWSER_GET_COOKIES_ENABLED` | unset (disabled) | Set exactly `true` to expose `browser_get_cookies`; URLs are restricted to the connected tab origin. |
 | `OP_CONNECT_HOST` | unset | HTTP(S) origin of a 1Password Connect server (`http://host:8080`), without credentials, path, query or fragment. The `op` wrapper of the pod uses it for `browser_fill_secret`, and `browser_save_secret` writes through it. |
 | `OP_CONNECT_WRITE_TOKEN` | unset | Connect token WITH write access, separate from the read-only `OP_CONNECT_TOKEN`. Without it `browser_save_secret` answers `SAVE_SECRET_NOT_CONFIGURED`. Seed it with `tr -d '\n'`. |
@@ -422,7 +421,18 @@ or readable by group or other users are refused. Credential values must be nonem
 inputs cannot preserve them. Create the file without a newline. The 1Password binary must honor
 `--no-newline`. The process captures both output streams and reports a fixed failure without
 including them. Provider references and filesystem paths are operator configuration only.
-The historical caller-provided `secretRef` and the `op-personal://` bridge are unavailable in this mode.
+For a 1Password one-time password, use the field ID and append `?attribute=otp` to
+the reference, for example `op://Fixture/Example/otp-field-id?attribute=otp`.
+This requests the current code. An ordinary reference to a TOTP field may read its seed.
+
+To migrate an older client, switch to a persistent HTTP MCP connection and use the
+alias from `tools/list` as shown above. The previous enable flag alone no longer
+advertises the tool. Provision the new alias file before switching clients. Calls
+with `secretRef`, stdio calls and the legacy `op-personal://` bridge are retired.
+For an extension installed via `/pair`, use the LAN setup flow in the extension
+to obtain a bound token. After approval, reconnect and use the resulting connection
+ID reported by `browser_list_connections` when configuring the alias. Legacy pairing
+and shared tokens still support ordinary browser tools.
 
 The extension verifies the current active top document and the live input before reading and
 again before writing. A different document, window, input, connection or session loses the
