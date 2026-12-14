@@ -251,14 +251,22 @@ if (reference.endsWith('/Broken')) {
   assert.equal(await invoked(), 0, 'wrong destinations and arguments are refused before resolution');
   await refused(a, 'browser_fill_secret', { alias: alias('fixture-broken'), selector: '#password', tabId: webId }, /source/);
 
-  const raced = await tab(a, origin + '/race');
+  const raceUrl = origin + '/race';
+  const raced = await tab(a, raceUrl);
   const racePage = await until(() => browser.pages().find(page => pageUrl(page, '/race')), 'racing tab');
+  // Seeing the URL only means the navigation committed. Wait for the field and the extension's content script.
+  await racePage.waitForURL(raceUrl, { waitUntil: 'load' });
+  await racePage.locator('#password').waitFor({ state: 'visible' });
+  assert.match(await ok(a, 'browser_state', { tabId: raced }), /input:password "Fixture password"/);
   const before = await invoked();
-  const racing = refused(a, 'browser_fill_secret', { alias: alias('fixture-delayed'), selector: '#password', tabId: raced }, /verified/i);
-  await until(async () => await invoked() > before, 'reader started');
-  await racePage.goto(origin + '/replacement');
-  await releaseDelayed();
-  await racing;
+  await Promise.all([
+    refused(a, 'browser_fill_secret', { alias: alias('fixture-delayed'), selector: '#password', tabId: raced }, /verified/i),
+    (async () => {
+      await until(async () => await invoked() > before, 'reader started');
+      await racePage.goto(origin + '/replacement');
+      await releaseDelayed();
+    })(),
+  ]);
   assert.equal(await valueMatches(racePage, ''), true);
   await rm(releasePath);
 
