@@ -58,7 +58,10 @@ export type ToolName =
   | 'browser_fill_form'
   | 'browser_passkey'
   // Internal to browser_save_secret: not an MCP tool, the extension answers the value to the server only
-  | 'browser_read_secret';
+  | 'browser_read_secret'
+  | 'private_fill_prepare'
+  | 'private_fill_write'
+  | 'private_fill_submit';
 
 /**
  * Message sent to the extension via WebSocket.
@@ -149,11 +152,11 @@ export interface ToolSchema {
  * `connectionId` pins a call to one browser; without it the server targets the
  * most recently used connection.
  */
-export type SecretReader = (reference: string) => Promise<string>;
-
 export interface Context {
-  /** Injectable server-side secret reader; values must never enter tool results or logs. */
-  readSecret?: SecretReader;
+  withPrivateTab?(
+    connectionId: string,
+    run: (send: Context['send'], sessionId: string) => Promise<ToolResult>,
+  ): Promise<ToolResult>;
   send(
     type: ToolName,
     payload?: Record<string, unknown>,

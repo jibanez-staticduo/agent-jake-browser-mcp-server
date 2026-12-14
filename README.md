@@ -135,8 +135,8 @@ also works while nothing is connected.
 | `AGENT_BROWSER_ALLOW_UNSAFE_CODE` | unset (disabled) | Set exactly `1` to enable `browser_run_code_unsafe`, which executes arbitrary JavaScript in the MCP server process. Only use it with fully trusted MCP clients. |
 | `AGENT_BROWSER_CONNECTION_LABELS` | unset | JSON map of `connectionId` to a friendly name (e.g. `{"259bc…":"mac"}`), so an MCP session can pick a paired browser by `id` or `name` instead of the global most-recently-used. |
 | `AGENT_BROWSER_DEFAULT_CONNECTION` | unset (most recently used) | Connection `id` or `name` used when a session has not chosen one. |
-| `AGENT_BROWSER_OP_BIN` | `op` | Reader binary for `browser_fill_secret`, invoked as `<bin> read <op://ref>` on the server machine to pull a 1Password secret without it crossing the transcript. |
-| `AGENT_BROWSER_OPP_BIN` | unset (`op-personal://` refused) | Reader for `op-personal://vault/item/field` in `browser_fill_secret`: invoked without a shell as `<bin> [AGENT_BROWSER_OPP_ARGS…] resolve-for-fill op://vault/item/field`, value on stdout. In production, `bridge/op-mcp-ssh` of `pocharlies-org/op-mcp-personal` (see below). Never falls back to `op`. |
+| `AGENT_BROWSER_SECRET_ALIASES_FILE` | unset | Absolute path to a private JSON file with operator-provisioned aliases and destinations. |
+| `AGENT_BROWSER_OP_BIN` | `op` | Trusted 1Password CLI binary, invoked without a shell as `op read <reference> --no-newline`. |
 | `AGENT_BROWSER_OPP_ARGS` | empty | Fixed leading arguments for `AGENT_BROWSER_OPP_BIN`, space-separated (`--client agent-jake`). |
 | `AGENT_BROWSER_GET_COOKIES_ENABLED` | unset (disabled) | Set exactly `true` to expose `browser_get_cookies`; URLs are restricted to the connected tab origin. |
 | `OP_CONNECT_HOST` | unset | HTTP(S) origin of a 1Password Connect server (`http://host:8080`), without credentials, path, query or fragment. The `op` wrapper of the pod uses it for `browser_fill_secret`, and `browser_save_secret` writes through it. |
@@ -253,7 +253,8 @@ ever written into the archive — authentication comes from pairing.
 
 | Tool | Description |
 |------|-------------|
-| `browser_fill_secret` | Read an `op://` (or `op-personal://`) reference on the server machine and type it into a field; the value never appears in arguments, results or logs |
+| `browser_fill_secret` | Safely fill a configured credential alias in a session-owned tab. Returns and logs status only. |
+| `browser_submit_secret` | Explicitly submit the same-origin POST form already filled in that tab. Returns status only. |
 | `browser_save_secret` | Copy a value shown on the page (a TOTP seed, an API token) into a field of a 1Password item: `ref`/`selector`/`regex` pick it, `destination: {vault, item, field}` receives it, `type` is `concealed` (default) or `otp`, `template` wraps it, `overwrite` (default false) replaces a field that already has a value |
 
 `browser_save_secret` asks the extension for the value through the internal message
@@ -364,27 +365,102 @@ src/
 
 MIT - See [LICENSE](LICENSE)
 
-### `op-personal://` (SC-1652)
+### Private credentials over MCP
 
-`browser_fill_secret` also takes `secretRef: op-personal://vault/item/field` for Dani's personal 1Password
-vaults, served by `op-mcp-personal` on his Mac (Touch ID, a Telegram grant valid for 24 h, a log line per access
-with no values). The server runs `AGENT_BROWSER_OPP_BIN`, which on the x86 is
+Use `browser_fill_secret` for passwords and configured secrets. The agent discovers operator-chosen aliases in the tool's `alias` input schema from `tools/list` and uses the alias named in the task or agent configuration. Choose names suitable for the tool catalog and transcript. The agent does not need to ask for or receive the password. Use a selector or a fresh top-frame ref from `browser_state` or `browser_snapshot`. Select a browser using `connection` and, for a web popup or another tab owned by the session, pass its `tabId`. Find a web popup after clicking its opener in the top frame of your own tab with `browser_click`, then list tabs for its ID.
 
-```sh
-AGENT_BROWSER_OPP_BIN=$HOME/src/op-mcp-personal/bridge/op-mcp-ssh
-AGENT_BROWSER_OPP_ARGS="--client agent-jake"
-# → op-mcp-ssh --client agent-jake resolve-for-fill op://vault/item/field
+Use the normal MCP client API. All names and coordinates below are synthetic:
+
+```js
+const { tools } = await client.listTools();
+const fill = tools.find(tool => tool.name === 'browser_fill_secret');
+if (!fill) throw new Error('Private credential tools are unavailable');
+const aliasProperty = fill.inputSchema.properties.alias;
+const aliases = aliasProperty.enum ?? [aliasProperty.const];
+if (!aliases.includes('fixture-login')) throw new Error('The task alias is unavailable');
+
+const target = { alias: 'fixture-login', connection: 'fixture-browser', tabId: 42 };
+const result = await client.callTool({
+  name: fill.name,
+  arguments: { ...target, selector: '#password' }
+});
+if (result.isError) throw new Error('Private fill was refused');
+// Call separately when the task authorizes sign-in.
+await client.callTool({ name: 'browser_submit_secret', arguments: target });
 ```
 
-The Mac decides everything else: allowed vaults (`llavero`, `Skirmshop`, `Private`; Security Rev. 3 in
-`policy.json`), complete references only, and the `agent-jake` SSH key, which never leaves the x86. That is why
-this reader only exists in a server instance on the x86 and never in the pod. The value goes to the field with
-the same redaction as `op://`. The agent gets only `Filled and verified the target field.` or a fixed error,
-never the bridge's output. Passkeys stay with `browser_passkey` (WebAuthn in the browser).
+On the HTTP server, set `AGENT_BROWSER_FILL_SECRET_ENABLED=true` and point
+`AGENT_BROWSER_SECRET_ALIASES_FILE` at a private regular JSON file. Restart the candidate to reload
+its catalog. Each alias binds an actual paired connection ID (see `browser_list_connections`), a
+canonical exact origin including any non-default port, and a selector for one top-frame input.
+The default input type is `password`. Use `"inputType": "text"` when an authorized single-line
+credential field, such as a one-time code, uses that type. HTTPS and loopback HTTP are accepted.
+Example operator configuration:
+
+```json
+{
+  "fixture-login": {
+    "connectionId": "11111111-2222-4333-8444-555555555555",
+    "origin": "https://login.example.test",
+    "selector": "#password",
+    "source": { "type": "1password", "reference": "op://Fixtures/Example/Password" }
+  },
+  "fixture-code": {
+    "connectionId": "11111111-2222-4333-8444-555555555555",
+    "origin": "https://login.example.test",
+    "selector": "#otp",
+    "inputType": "text",
+    "source": { "type": "file", "path": "/run/agent-jake/fixture-code" }
+  }
+}
+```
+
+Set the credential file and the alias configuration to mode `0600` or `0400` and keep parent
+directories under operator control. The leaf must be a regular file. Symlinks and files writable
+or readable by group or other users are refused. Credential values must be nonempty UTF-8 up to
+16 KiB. Spaces and Unicode are preserved. CR, LF and NUL are rejected because single-line
+inputs cannot preserve them. Create the file without a newline. The 1Password binary must honor
+`--no-newline`. The process captures both output streams and reports a fixed failure without
+including them. Provider references and filesystem paths are operator configuration only.
+The historical caller-provided `secretRef` and the `op-personal://` bridge are unavailable in this mode.
+
+The extension verifies the current active top document and the live input before reading and
+again before writing. A different document, window, input, connection or session loses the
+authorization. The only supported popup is a web document in a browser tab or web popup window
+opened by a top-frame click on a session-owned tab. Agent Jake's own side panel is browser UI
+for configuring the agent, and extension UI, password-manager UI, iframes, stdio and older
+extensions cannot receive private fills.
+
+After a write attempt crosses into a document, its tab stays protected until closure. Read,
+evaluate, click, capture, network inspection, and the internal save-secret reader cannot operate
+on it. Tab listings suppress its title and URL, and the extension discards its console and
+network events. Other tabs can still be inspected with ordinary DOM tools. The extension blocks
+arbitrary code and file upload across the browser while any tab is protected. The configured
+connection also blocks MCP evaluate, iframe evaluate/click, upload and cookie export before
+a fill, to limit preinstalled readers. The HTTP candidate removes unrestricted server-side JavaScript when it
+loads aliases. Submit explicitly using `browser_submit_secret` on the same tab and alias. It calls
+the attached form's native submit flow only for a same-origin POST in the same window and
+returns an acknowledgment, without returning page data. Use `browser_close_tab` when done. A
+browser or worker restart can make a pending credential operation unavailable.
+
+Keep this HTTP listener private. The direct `/mcp` endpoint has no client authentication; expose
+it only through an authenticated gateway restricted to clients entitled to all configured aliases,
+or to trusted local clients on a private host. Use a dedicated, trusted browser profile and a
+bound pairing token. Use WSS for a remote extension. The trusted HTTP server and paired extension
+handle the value in memory. MCP calls and transcripts can contain alias, field, target and status,
+and contain no value from this flow. The receiving page can read, log, transform, transmit or
+persist the credential. Any separate browser control, extensions, host access, telemetry outside
+Agent Jake, or code that the page already runs remain subject to the deployment's own trust
+boundary. A page that echoes or shares a credential with another document can expose it there.
+The tool does not store a credential or put it on the clipboard.
+
+For the synthetic browser and MCP check, build both worktrees, then run from the server worktree:
+`TMPDIR=/dev/shm xvfb-run -a node tests/private-fill.e2e.mjs`. Set `AJB_TEST_EXTENSION` if the compiled
+extension is not in the sibling `extension/dist` directory.
 
 ### StaticDuo runtime safety
 
-`AGENT_BROWSER_FILL_SECRET_ENABLED` enables fill only when exactly `true`; default is off.
+`AGENT_BROWSER_FILL_SECRET_ENABLED` enables the private-credential catalog only when exactly `true` and there is a valid alias file. The default is off.
 `AGENT_BROWSER_OP_BACKEND` selects `connect` (read-only Connect) or `service-account` (`op read`).
 `BROWSER_TRUSTED_PROXY_IPS` is the comma-separated literal IP allowlist for forwarding headers.
 `BROWSER_TRUST_PROXY` set to `true` trusts forwarding headers only while browser authentication is enabled.

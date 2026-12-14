@@ -62,6 +62,7 @@ export interface WSServer {
   server: WebSocketServer;
   registry: ConnectionRegistry;
   getConnection(connectionId?: string): WebSocket | null;
+  isPairedConnection(connectionId: string): boolean;
   listConnectionInfos(): BrowserConnectionInfo[];
   /** Send and await the extension response, targeting one connection. */
   sendTo(
@@ -123,6 +124,7 @@ export function createWSServer(options: WSServerOptions): WSServer {
   const tokenStore = options.tokenStore ?? getSharedTokenStore();
   const connectionLabels = parseLabels(process.env.AGENT_BROWSER_CONNECTION_LABELS);
   const registry = new ConnectionRegistry();
+  const pairedSockets = new WeakSet<WebSocket>();
   const trustedProxyIps = parseTrustedProxyIps(process.env.BROWSER_TRUSTED_PROXY_IPS);
   const pendingRequests = new Map<string, {
     connectionId: string;
@@ -208,6 +210,9 @@ export function createWSServer(options: WSServerOptions): WSServer {
       do {
         connectionId = registry.nextAnonymousId();
       } while (isReservedName(connectionId) || registry.get(connectionId));
+    }
+    if (boundIdentity(params) && /^chrome-extension:\/\/[a-p]{32}$/.test(req.headers.origin ?? '')) {
+      pairedSockets.add(ws);
     }
     const { added, replaced } = registry.add({
       connectionId,
@@ -359,6 +364,11 @@ export function createWSServer(options: WSServerOptions): WSServer {
   return {
     server,
     registry,
+
+    isPairedConnection(connectionId) {
+      const target = targetSocket(connectionId);
+      return target !== null && pairedSockets.has(target.ws);
+    },
 
     getConnection(connectionId?: string) {
       return targetSocket(connectionId)?.ws ?? null;

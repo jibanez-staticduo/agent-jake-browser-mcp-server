@@ -22,6 +22,8 @@ import { readSetupConfig, setupClientIp, setupField, singleHeader } from './setu
 import { setupPage } from './setup-page.js';
 import { createSetupStore } from './setup-store.js';
 import { isAuthEnabled } from './ws-server.js';
+import { loadSecretAliases } from './secret-source.js';
+import { isPrivateTool } from './tools/private-fill.js';
 
 const PORT = Number(process.env.MCP_HTTP_PORT || 8000);
 const WS_PORT = Number(process.env.BROWSER_WS_PORT || 8765);
@@ -68,7 +70,15 @@ const context = createContext({
   port: WS_PORT,
   isSetupNameReserved: setupStore?.isReserved,
 });
-const allTools = getAllTools();
+const aliases = await loadSecretAliases().catch((error) => {
+  console.error(error.message);
+  return new Map();
+});
+const allTools = getAllTools(aliases);
+const secretConnections = new Set([...aliases.values()].map(entry => entry.connectionId));
+const privateConnectionBlocked = new Set([
+  'browser_evaluate', 'browser_iframe_eval', 'browser_iframe_click', 'browser_upload_file', 'browser_get_cookies',
+]);
 const toolMap = new Map(allTools.map((tool) => [tool.schema.name, tool]));
 
 // Each MCP session works in its own tab, even with several on one browser (src/session-tabs.ts).
@@ -76,6 +86,7 @@ const toolMap = new Map(allTools.map((tool) => [tool.schema.name, tool]));
 const sessionTabs = createSessionTabs({
   ownerOf: (connectionId, tabId) => tabReaper.ownerOf(connectionId, tabId),
   claim: (connectionId, tabId, sessionId) => tabReaper.claim(connectionId, tabId, sessionId),
+  privateTargetOwnedBy: (connectionId, tabId, sessionId) => tabReaper.privateTargetOwnedBy(connectionId, tabId, sessionId),
 });
 
 // Agent tabs close when their MCP session ends or after this long without use (src/tab-reaper.ts).
@@ -144,6 +155,10 @@ async function callTool(name, rawArgs, sessionId) {
   tabReaper.touchSession(sessionId);
 
   const args = { ...(rawArgs ?? {}) };
+  const privateTool = isPrivateTool(name);
+  if (privateTool && args.connection !== undefined && (typeof args.connection !== 'string' || !args.connection.trim())) {
+    return textContent('Invalid private credential connection.', true);
+  }
   const requested =
     typeof args.connection === 'string' && args.connection.trim() ? args.connection.trim() : undefined;
   delete args.connection;
@@ -151,7 +166,7 @@ async function callTool(name, rawArgs, sessionId) {
   // tools' zod schemas never see it (src/session-tabs.ts checks who owns it).
   let explicitTabId;
   if (acceptsExplicitTab(name) && args.tabId !== undefined) {
-    if (!Number.isInteger(args.tabId)) return textContent('tabId must be an integer', true);
+    if (!Number.isSafeInteger(args.tabId) || (privateTool && args.tabId <= 0)) return textContent('Invalid tabId.', true);
     explicitTabId = args.tabId;
     delete args.tabId;
   }
@@ -200,13 +215,20 @@ async function callTool(name, rawArgs, sessionId) {
     open: openConnections(),
     labels: CONNECTION_LABELS,
   });
-  if (!target.ok) return textContent(target.error, true);
+  if (!target.ok) return textContent(privateTool ? 'Select an available paired browser.' : target.error, true);
+  if (secretConnections.has(target.connectionId) && privateConnectionBlocked.has(name)) {
+    return textContent('This tool is unavailable on browsers configured for private credentials.', true);
+  }
+  if (secretConnections.has(target.connectionId) && (name === 'browser_new_tab' || name === 'browser_navigate') &&
+      typeof args.url === 'string' && !/^(?:https?:\/\/|about:blank$)/i.test(args.url)) {
+    return textContent('This browser accepts only web URLs and about:blank.', true);
+  }
   if (target.sticky && sessionId) sessionDefaults.set(sessionId, target.connectionId);
 
   const keepOpenMinutes = typeof args.keepOpenMinutes === 'number' ? args.keepOpenMinutes : undefined;
   // The reaper sits under the router: it sees what is sent to the browser (never a refused command).
   const tracked = tabReaper.track(context.forConnection(target.connectionId), sessionId, target.connectionId, keepOpenMinutes);
-  return tool.handle(sessionTabs.route(tracked, sessionId, target.connectionId, { explicitTabId }), args);
+  return tool.handle(sessionTabs.route(tracked, sessionId, target.connectionId, { explicitTabId, paired: context.wsServer.isPairedConnection(target.connectionId) }), args);
 }
 
 function createMcpServer() {
@@ -225,7 +247,7 @@ function createMcpServer() {
     try {
       return await callTool(request.params.name, request.params.arguments, extra?.sessionId);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = isPrivateTool(request.params.name) ? 'Private credential operation failed.' : error instanceof Error ? error.message : String(error);
       return textContent(message, true);
     }
   });

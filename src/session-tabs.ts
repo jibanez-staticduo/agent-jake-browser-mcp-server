@@ -28,6 +28,7 @@
  */
 import type { Context, ExtensionResponse, ToolName } from './types.js';
 import { logger } from './utils/logger.js';
+import { errorResult } from './tools/types.js';
 
 /** Commands that choose or list tabs themselves, or do not touch one. */
 const NOT_ROUTED = new Set<ToolName>([
@@ -46,6 +47,7 @@ const NOT_QUEUED = new Set<ToolName>(['browser_wait'] as ToolName[]);
 export interface TabOwnership {
   ownerOf(connectionId: string, tabId: number): { sessionId: string; sessionClosed: boolean } | undefined;
   claim(connectionId: string, tabId: number, sessionId: string): boolean;
+  privateTargetOwnedBy?(connectionId: string, tabId: number, sessionId: string): boolean;
 }
 
 /** Tab-management commands name their own tab in `tabId`; the others take it as an explicit target. */
@@ -59,6 +61,7 @@ export function acceptsExplicitTab(type: string): boolean {
 export interface RouteOptions {
   /** `tabId` the caller asked for on a command that does not have one of its own. */
   explicitTabId?: number;
+  paired?: boolean;
 }
 
 export interface SessionTabs {
@@ -229,6 +232,23 @@ export function createSessionTabs(ownership?: TabOwnership): SessionTabs {
     };
     return {
       ...context,
+      withPrivateTab: (authorizedConnection, run) => queued(connectionId, async () => {
+        const epoch = invalidate(context, connectionId);
+        const tabId = options.explicitTabId ?? (sessionId ? tabs.get(key(sessionId, connectionId)) : undefined);
+        if (!sessionId || !options.paired || authorizedConnection !== connectionId || tabId === undefined) {
+          return errorResult('Private credential tools require a paired browser and a tab owned by this session.');
+        }
+        const permitted = () => {
+          return invalidate(context, connectionId) === epoch && !closedSessions.has(sessionId) &&
+            ownership?.privateTargetOwnedBy?.(connectionId, tabId, sessionId) === true;
+        };
+        if (!permitted()) return errorResult('Private credential tools require a tab owned by this session.');
+        const send: Context['send'] = (type, payload) => {
+          if (!permitted()) throw new Error('The session no longer owns this tab.');
+          return context.send(type, { ...payload, targetTabId: tabId });
+        };
+        return run(send, sessionId);
+      }),
       claimTab: (tabId) => queued(connectionId, async () => {
         invalidate(context, connectionId);
         return claimTab(context, sessionId, connectionId, tabId);
