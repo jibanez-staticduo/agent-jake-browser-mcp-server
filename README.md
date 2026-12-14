@@ -449,9 +449,15 @@ arbitrary code and file upload across the browser while any tab is protected. Th
 connection also blocks MCP evaluate, iframe evaluate/click, upload and cookie export before
 a fill, to limit preinstalled readers. The HTTP candidate removes unrestricted server-side JavaScript when it
 loads aliases. Submit explicitly using `browser_submit_secret` on the same tab and alias. It calls
-the attached form's native submit flow only for a same-origin POST in the same window and
-returns an acknowledgment, without returning page data. Use `browser_close_tab` when done. A
+the attached form's constraint validation and constructs its form data. For URL-encoded and
+multipart forms with a same-origin POST and a same-window target, it sends the POST without
+following redirects or navigating the tab. The acknowledgment indicates dispatch and contains
+no response body. Use `browser_close_tab` when done. A
 browser or worker restart can make a pending credential operation unavailable.
+Claiming an eligible tab transfers permission for a fresh fill. A previous
+session's submission grant stays with that session. Cancellation fences work
+that has yet to reach the next dispatch boundary. It cannot undo a write
+already delivered to the document or a POST already dispatched.
 
 Keep this HTTP listener private. The direct `/mcp` endpoint has no client authentication; expose
 it only through an authenticated gateway restricted to clients entitled to all configured aliases,

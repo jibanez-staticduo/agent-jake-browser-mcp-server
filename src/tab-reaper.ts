@@ -189,9 +189,10 @@ export function createTabReaper(options: TabReaperOptions): TabReaper {
       return;
     }
 
-    const opened = result.newTabOpened as { id?: number; url?: string; windowId?: number; openerTabId?: number; sourceFrameId?: number } | undefined;
+    const opened = result.newTabOpened as { id?: number; url?: string; windowId?: number; openerTabId?: number; sourceFrameId?: number; privatePopupEligible?: boolean } | undefined;
     if (typeof opened?.id === 'number') {
-      const ownedOpener = type === 'browser_click' && opened.sourceFrameId === 0 && typeof opened.openerTabId === 'number' &&
+      const ownedOpener = type === 'browser_click' && opened.privatePopupEligible === true &&
+        opened.sourceFrameId === 0 && typeof opened.openerTabId === 'number' &&
         (payload.targetTabId === undefined || payload.targetTabId === opened.openerTabId) &&
         privateTargetOwnedBy(connectionId, opened.openerTabId, sessionId);
       adopt(sessionId, connectionId, opened.id, opened.url ?? '', opened.windowId, ownedOpener);

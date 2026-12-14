@@ -84,6 +84,7 @@ function fixturePage(request, response) {
   <iframe src="/frame" ${url.pathname === '/frame' ? 'hidden srcdoc="nested"' : ''}></iframe>
   <form method="post" action="/submit">
   <label for="password">Fixture password</label><input id="password" name="password" type="password" aria-label="Fixture password">
+  <input type="hidden" name="action" value="clobber"><input type="hidden" name="method" value="clobber"><input type="hidden" name="target" value="clobber">
   <input id="other" type="password"><button>Sign in</button></form>
   <script>password.addEventListener('change', () => {
     setTimeout(() => {
@@ -193,6 +194,7 @@ try {
   const shutdown = once(processHandle, 'exit');
   processHandle.kill();
   await shutdown;
+  processHandle = undefined;
 
   const statePath = join(dir, 'op-invocations');
   const releasePath = join(dir, 'release');
@@ -334,7 +336,9 @@ if (reference.endsWith('/Broken')) {
   await until(async () => await invoked() > readsBeforeCancel, 'resolver started for cancelled fill');
   controller.abort();
   await cancelled;
+  const cancelledAt = Date.now();
   await ok(a, 'browser_state', { tabId: cancelledId });
+  assert.ok(Date.now() - cancelledAt < 5000, 'HTTP cancellation must release the queue before the provider times out');
   assert.equal(await valueMatches(cancelledPage, ''), true);
   await ok(a, 'browser_close_tab', { tabId: cancelledId });
 
@@ -360,7 +364,11 @@ if (reference.endsWith('/Broken')) {
   const passwordLine = snapshot.split('\n').find(line => /input:password.*Fixture password/i.test(line));
   const ref = passwordLine?.match(/\[(s\d+e\d+|\d+)(?:\||\])/i)?.[1];
   assert.ok(ref, 'normal browser_state exposed the top-frame password field ref');
-  await ok(a, 'browser_fill_secret', { alias: alias('fixture-popup'), ref, tabId: popupId });
+  const updatedSnapshot = await ok(a, 'browser_state', { tabId: popupId });
+  const updatedRef = updatedSnapshot.split('\n').find(line => /input:password.*Fixture password/i.test(line))?.match(/\[(s\d+e\d+|\d+)(?:\||\])/i)?.[1];
+  assert.ok(updatedRef && updatedRef !== ref);
+  await refused(a, 'browser_fill_secret', { alias: alias('fixture-popup'), ref, tabId: popupId }, /refused/i);
+  await ok(a, 'browser_fill_secret', { alias: alias('fixture-popup'), ref: updatedRef, tabId: popupId });
   assert.equal(await valueMatches(popup, canaryOp), true);
   assert.equal(postCount, 0, 'fill never submits implicitly');
   await delay(500);
@@ -373,6 +381,13 @@ if (reference.endsWith('/Broken')) {
   }
   await ok(b, 'browser_list_tabs', { connection: id });
   await refused(a, 'browser_submit_secret', { alias: alias('fixture-web'), tabId: popupId }, /refused/i);
+  await popup.evaluate(() => {
+    const form = document.querySelector('form');
+    form.addEventListener('formdata', () => form.setAttribute('target', '_blank'), { once: true });
+  });
+  await refused(a, 'browser_submit_secret', { alias: alias('fixture-popup'), tabId: popupId }, /refused/i);
+  assert.equal(postCount, 0);
+  await popup.evaluate(() => document.querySelector('form').removeAttribute('target'));
   assert.equal(await valueMatches(popup, canaryOp), true);
   assertClean();
   await ok(a, 'browser_submit_secret', { alias: alias('fixture-popup'), tabId: popupId });
@@ -439,9 +454,10 @@ if (reference.endsWith('/Broken')) {
   for (const client of clients) await client.close().catch(() => {});
   socket?.terminate();
   await browser?.close().catch(() => {});
-  if (processHandle?.exitCode === null) {
+  if (processHandle?.exitCode === null && processHandle.signalCode === null) {
+    const exited = once(processHandle, 'exit');
     processHandle.kill();
-    await once(processHandle, 'exit').catch(() => {});
+    await exited.catch(() => {});
   }
   http?.close();
   secondHttp?.close();

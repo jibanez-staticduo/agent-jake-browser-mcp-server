@@ -137,7 +137,7 @@ function annotateToolSchema(tool) {
     };
     annotated.inputSchema.properties.tabId = {
       type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
-      description: 'A tab opened by this session, or a supported popup it opened. Switching to an existing tab does not authorize private fills.',
+      description: 'A tab or supported popup owned by this session, including an eligible tab acquired with browser_claim_tab. Switching to a user tab does not authorize private fills.',
     };
   }
   return annotated;
